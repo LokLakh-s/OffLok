@@ -2,6 +2,13 @@
 
 What changes from one OffLok release to the next. Each release's notes on GitHub start with its section here.
 
+## 0.6.6
+
+- **macOS and Android:** OpenSSL 3.5.10, linked into Unbound, with the fixes for CVE-2026-107493, CVE-2026-107494,
+  CVE-2026-107496, CVE-2026-120666, CVE-2026-121482, CVE-2026-124709, CVE-2026-35190, CVE-2026-84785, CVE-2026-84786,
+  CVE-2026-88822, CVE-2026-88823, CVE-2026-95691, CVE-2026-95692 ([its
+  notes](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10)).
+
 ## 0.6.5
 
 - **Windows: turning OffLok off or uninstalling it could leave a connection without DNS.** When a connection
