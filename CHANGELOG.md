@@ -2,6 +2,11 @@
 
 What changes from one OffLok release to the next. Each release's notes on GitHub start with its section here.
 
+## 0.6.6
+
+- **Windows, macOS and Android:** Unbound 1.26.3 from NLnet Labs ([their
+  notes](https://github.com/NLnetLabs/unbound/releases/tag/release-1.26.3)).
+
 ## 0.6.5
 
 - **Windows: turning OffLok off or uninstalling it could leave a connection without DNS.** When a connection
