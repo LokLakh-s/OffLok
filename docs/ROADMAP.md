@@ -1,4 +1,4 @@
-# OffLok — roadmap
+# OffLok - roadmap
 
 The milestones of [PLAN.md](PLAN.md), ticked as they land.
 
