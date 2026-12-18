@@ -110,7 +110,7 @@ The milestones of [PLAN.md](PLAN.md), ticked as they land.
 - [x] Local channel: requests bounded in size and number, real deadlines on Windows's pipe, the pipe's owner checked
 - [x] macOS: the command the menu bar app runs as root is root's alone; no Unbound from Homebrew's folders; the
       network services read every 30 seconds instead of 5
-- [x] Releases build OpenSSL, Unbound and libunbound from their sources, never from a cache; Go 1.27.4 everywhere
+- [x] Releases build OpenSSL, Unbound and libunbound from their sources, never from a cache; Go 1.27.5 everywhere
 - [x] The CI on pull requests; govulncheck every day; Dependabot once a week
 - [x] offlokd.log capped while offlokd runs; the settings synced to disk before they replace the old ones
 - [x] Windows: Unbound as LocalService (its token, LocalService's own window station: `unbound.exe` imports USER32);

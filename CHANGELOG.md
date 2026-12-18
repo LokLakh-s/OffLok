@@ -2,6 +2,13 @@
 
 What changes from one OffLok release to the next. Each release's notes on GitHub start with its section here.
 
+## 0.6.7
+
+- **All platforms:** Go 1.27.5, with the fixes for GO-2026-7037, GO-2026-7038, GO-2026-7049, GO-2026-7051 and
+  GO-2026-7052 (net/http, its HTTP/2 and encoding/json), which OffLok's code reaches; golang.org/x/net 0.64.0,
+  github.com/miekg/dns 1.1.74, golang.org/x/sys 0.51.0.
+- **Android:** the build uses Gradle 9.9.3.
+
 ## 0.6.6
 
 - **Windows, macOS and Android:** Unbound 1.26.3 from NLnet Labs ([their

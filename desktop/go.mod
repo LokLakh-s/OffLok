@@ -2,7 +2,7 @@ module github.com/loklakh-s/offlok/desktop
 
 go 1.27
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/loklakh-s/offlok v0.0.0
@@ -16,7 +16,7 @@ require (
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/godbus/dbus/v5 v5.2.4 // indirect
 	github.com/miekg/dns v1.1.74 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 )
 
