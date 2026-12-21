@@ -16,9 +16,13 @@ import (
 )
 
 const (
-	pauseFor      = 10 * time.Minute
-	listsInterval = time.Hour // how often the lists loop looks whether a list is a day old
+	pauseFor        = 10 * time.Minute
+	listsInterval   = time.Hour        // how often the lists loop looks whether a list is a day old
+	listsWaitOnline = 15 * time.Second // how often it looks whether it can download, until it can
 )
+
+// listsRetry is the wait after a failed download, longer each time in a row.
+var listsRetry = []time.Duration{2 * time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}
 
 // BlockingStatus is the blocking's part of the status.
 type BlockingStatus struct {
@@ -57,20 +61,31 @@ func (d *Daemon) blocked(name string) bool {
 }
 
 // listsLoop keeps the lists the settings select loaded: at start (from disk, so blocking works without a network),
-// on every change of the settings, and once an hour, downloading those a day old.
+// on every change of the settings, and once an hour, downloading those a day old. A download waits until the
+// lists' servers can be found (at boot, offlokd starts before the network); one that failed is tried again after
+// 2, 5 and 15 minutes, then every hour.
 func (d *Daemon) listsLoop(ctx context.Context) {
-	t := time.NewTicker(listsInterval)
-	defer t.Stop()
 	var loaded []blocklist.Selected
+	failures := 0
 	for {
+		next := listsInterval
 		sel := selection(d.currentSettingsNoMark())
 		if d.Lists.Due(sel) {
-			rctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-			if err := d.Lists.Refresh(rctx, sel); err != nil {
-				d.Log.Printf("blocklists: %v", err)
+			if !d.online() {
+				next = listsWaitOnline
+			} else {
+				rctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				err := d.Lists.Refresh(rctx, sel)
+				cancel()
+				loaded = nil // reload what was downloaded
+				if err != nil {
+					d.Log.Printf("blocklists: %v", err)
+					next = listsRetry[min(failures, len(listsRetry)-1)]
+					failures++
+				} else {
+					failures = 0
+				}
 			}
-			cancel()
-			loaded = nil // reload what was downloaded
 		}
 		if !slices.Equal(sel, loaded) {
 			if err := d.Lists.Load(sel); err != nil {
@@ -80,13 +95,28 @@ func (d *Daemon) listsLoop(ctx context.Context) {
 				d.flushCaches()
 			}
 		}
+		t := time.NewTimer(next)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
 		case <-d.listWake:
+			t.Stop()
 		}
 	}
+}
+
+// online reports whether names resolve, through OffLok or the system's own DNS: not while offlokd starts, without
+// any network, or in strict mode cut off from the root.
+func (d *Daemon) online() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch d.status.State {
+	case Direct, FallbackDoT, FallbackNetwork, Off, Failed:
+		return true
+	}
+	return false
 }
 
 // currentSettingsNoMark reads the settings without taking the main loop's "changed" mark.

@@ -134,8 +134,16 @@ func TestRenderPassesCheckconf(t *testing.T) {
 		t.Skip("unbound-checkconf not installed")
 	}
 	dir := t.TempDir()
+	control := filepath.Join(dir, "control")
+	if err := os.Mkdir(control, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ControlKeys(control); err != nil {
+		t.Fatal(err)
+	}
 	for name, c := range map[string]Config{"recursive": baseConfig(), "tls": baseConfig(), "network": baseConfig()} {
 		c.Directory = dir
+		c.ControlPort, c.ControlDir = 53531, control
 		c.TrustAnchorFile = filepath.Join(dir, "root.key")
 		c.NetworkDNS = []netip.Addr{netip.MustParseAddr("192.168.1.254")}
 		c.LocalZones = PrivateZones()
@@ -184,5 +192,34 @@ func TestRenderWindows(t *testing.T) {
 	}
 	if !strings.Contains(s, "tls-win-cert: yes") {
 		t.Errorf("Windows checks DNS-over-TLS against its own store:\n%s", s)
+	}
+}
+
+// The remote control listens on 127.0.0.1 only, with certificates; without a port it stays closed.
+func TestRenderRemoteControl(t *testing.T) {
+	out, err := Render(baseConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "control-enable: no") {
+		t.Errorf("no port, no remote control:\n%s", out)
+	}
+	c := baseConfig()
+	c.ControlPort, c.ControlDir = 53531, "/var/lib/unbound/offlok/control"
+	out, err = Render(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	for _, want := range []string{"control-enable: yes\n", "control-interface: 127.0.0.1\n", "control-port: 53531\n",
+		"control-use-cert: yes\n", `server-key-file: "/var/lib/unbound/offlok/control/unbound_server.key"`,
+		`server-cert-file: "/var/lib/unbound/offlok/control/unbound_server.pem"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	c.ControlDir = ""
+	if _, err := Render(c); err == nil {
+		t.Error("a remote control without keys must be refused")
 	}
 }

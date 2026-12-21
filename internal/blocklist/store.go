@@ -161,7 +161,19 @@ func (s *Store) Refresh(ctx context.Context, sel []Selected) error {
 			errs = append(errs, saveErr)
 		}
 	}
-	return errors.Join(errs...)
+	return joinOneLine(errs)
+}
+
+// joinOneLine joins errors with "; ": the log keeps one dated line, where errors.Join's lines came without a date.
+func joinOneLine(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	parts := make([]string, len(errs))
+	for i, e := range errs {
+		parts[i] = e.Error()
+	}
+	return errors.New(strings.Join(parts, "; "))
 }
 
 func (s *Store) fetch(ctx context.Context, src Source, m Meta) (Meta, error) {

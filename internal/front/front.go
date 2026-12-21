@@ -17,6 +17,15 @@ import (
 // or "Trust this site".
 const blockedTTL = 10
 
+// upstreamWait is how long a query waits for Unbound. Unbound answers from its stale cache after 1.8 seconds
+// (serve-expired-client-timeout), and a client has asked again or given up well before this (Windows asks again
+// after one second): a hung Unbound must not hold every query 10 seconds.
+const upstreamWait = 4 * time.Second
+
+// idleConns is how many UDP sockets to Unbound the front keeps between queries: one per query cost a socket's
+// creation and a bind each time, several times what Unbound spends answering from its cache.
+const idleConns = 16
+
 // Server is the front.
 type Server struct {
 	Listen   []netip.AddrPort
@@ -26,6 +35,7 @@ type Server struct {
 
 	mu      sync.Mutex
 	servers []*dns.Server
+	idle    []*dns.Conn // UDP sockets to Unbound, free for the next query
 }
 
 // Start binds UDP and TCP on every listen address, or none.
@@ -63,6 +73,10 @@ func (s *Server) Stop() {
 	defer s.mu.Unlock()
 	stopAll(s.servers)
 	s.servers = nil
+	for _, c := range s.idle {
+		c.Close()
+	}
+	s.idle = nil
 }
 
 // Running reports whether the front listens.
@@ -91,8 +105,7 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
 		network = "tcp"
 	}
-	c := &dns.Client{Net: network, Timeout: 10 * time.Second}
-	r, _, err := c.Exchange(q, s.Upstream.String())
+	r, err := s.exchange(q, network)
 	if err != nil {
 		fail := new(dns.Msg)
 		fail.SetRcode(q, dns.RcodeServerFailure)
@@ -101,6 +114,51 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 		return
 	}
 	_ = w.WriteMsg(r)
+}
+
+// exchange asks Unbound, over a UDP socket kept from an earlier query when there is one. A socket that failed is
+// closed, never kept: a late answer to its query must not reach the next one.
+func (s *Server) exchange(q *dns.Msg, network string) (*dns.Msg, error) {
+	c := &dns.Client{Net: network, Timeout: upstreamWait}
+	if network != "udp" {
+		r, _, err := c.Exchange(q, s.Upstream.String())
+		return r, err
+	}
+	conn := s.takeConn()
+	if conn == nil {
+		var err error
+		if conn, err = c.Dial(s.Upstream.String()); err != nil {
+			return nil, err
+		}
+	}
+	r, _, err := c.ExchangeWithConn(q, conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	s.putConn(conn)
+	return r, nil
+}
+
+func (s *Server) takeConn() *dns.Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.idle); n > 0 {
+		c := s.idle[n-1]
+		s.idle = s.idle[:n-1]
+		return c
+	}
+	return nil
+}
+
+func (s *Server) putConn(c *dns.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.servers) == 0 || len(s.idle) >= idleConns { // stopped, or enough kept
+		c.Close()
+		return
+	}
+	s.idle = append(s.idle, c)
 }
 
 // blockedAnswer is 0.0.0.0 for A, :: for AAAA, and no data for the other types: programs give up at once, where a

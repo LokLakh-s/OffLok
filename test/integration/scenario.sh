@@ -19,6 +19,11 @@ beyond_loopback() { ss -lnt | awk 'NR > 1 {print $4}' | grep -E ":(53|53530)$" |
 check "unbound listens on its internal port" sh -c 'ss -lnt | grep -q "127.0.0.1:53530 "'
 check "the front listens on the loopback" sh -c 'ss -lntp | grep -q "127.0.0.1:53 .*offlokd"'
 if beyond_loopback >/dev/null; then nok "nothing answers DNS beyond the loopback: $(beyond_loopback | tr '\n' ' ')"; else ok "nothing answers DNS beyond the loopback"; fi
+# Unbound's remote control, through which it takes a new configuration in place, its cache kept. Its keys would let
+# whoever reads them command Unbound: root's alone.
+ctl=$(awk '/control-port:/ {print $2}' /var/lib/unbound/offlok/unbound.conf)
+check "unbound's remote control listens on 127.0.0.1 only" sh -c "[ -n '$ctl' ] && ss -lnt | grep -q '127.0.0.1:$ctl ' && ! ss -lnt | grep -v '127.0.0.1:$ctl ' | grep -q ':$ctl '"
+check "its keys are root's alone" test "$(stat -c %a%U /var/lib/unbound/offlok/control)" = 700root
 
 capture sh -c 'for n in wikipedia.org debian.org kernel.org gnu.org nas.lan; do getent ahosts $n; done'
 check "public names never reach the network's DNS" test "$(leaked)" -eq 0
@@ -50,6 +55,9 @@ for p in udp tcp; do
 done
 resolvectl domain eth0 lan home # a network change: OffLok probes at once
 check "falls back to the network's DNS" wait_state "Fallback:" 30
+# kernel.org was looked up from the root above: the fallback kept Unbound's cache, the network's DNS never hears it.
+capture dig @127.0.0.1 kernel.org A
+check "the fallback keeps the cache" test "$(leaked)" -eq 0
 check "names resolve in fallback" getent ahosts example.org
 
 offlok strict on >/dev/null

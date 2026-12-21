@@ -82,12 +82,14 @@ var en = map[string]string{
 	"blocking.paused":         ", paused until %s",
 	"check.free":              "%s is not blocked.",
 	"check.blocked":           "%s is blocked (%s: %s lists %s). To let it through: sudo offlok trust %[1]s",
+	"check.blocked.windows":   "%s is blocked (%s: %s lists %s). To let it through, from a terminal opened as administrator: offlok trust %[1]s",
 	"check.trusted":           "%s is in your trusted sites (%s would block it).",
 	"check.paused":            "%s is listed by %s, but the blocking is paused.",
 	"tray.open":               "Open OffLok",
 	"tray.quit":               "Quit the tray icon (OffLok keeps running)",
 	"err.not-running":         "offlokd is not running. Start it with: sudo systemctl start offlokd",
 	"err.denied.windows":      "This needs administrator rights: run it again from a terminal opened as administrator.",
+	"err.denied.macos":        "This needs administrator rights: run it again with sudo.",
 	"err.not-running.windows": "The OffLok service is not running. Start it from Services, or: sc start OffLok (as administrator)",
 	"err.not-running.macos":   "offlokd is not running. Start it with: sudo /usr/local/libexec/offlok/offlokd install",
 	"done":                    "Done.",
@@ -118,7 +120,8 @@ var en = map[string]string{
 
   updates on | off          look for a new version once a day on GitHub, which then sees this computer's address
   update                    download the new version, check its signature and install it
-
+`,
+	"usage.polkit": `
   --polkit before a command asks for the administrator's password in the desktop session, instead of sudo.
 `,
 }
@@ -159,12 +162,14 @@ var fr = map[string]string{
 	"blocking.paused":         ", en pause jusqu'à %s",
 	"check.free":              "%s n'est pas bloqué.",
 	"check.blocked":           "%s est bloqué (%s : %s contient %s). Pour le laisser passer : sudo offlok trust %[1]s",
+	"check.blocked.windows":   "%s est bloqué (%s : %s contient %s). Pour le laisser passer, depuis un terminal ouvert en administrateur : offlok trust %[1]s",
 	"check.trusted":           "%s fait partie de tes sites de confiance (%s le bloquerait).",
 	"check.paused":            "%s est dans %s, mais le blocage est en pause.",
 	"tray.open":               "Ouvrir OffLok",
 	"tray.quit":               "Quitter l'icône (OffLok continue de tourner)",
 	"err.not-running":         "offlokd ne tourne pas. Lance-le avec : sudo systemctl start offlokd",
 	"err.denied.windows":      "Il faut les droits d'administrateur : relance la commande depuis un terminal ouvert en administrateur.",
+	"err.denied.macos":        "Il faut les droits d'administrateur : relance la commande avec sudo.",
 	"err.not-running.windows": "Le service OffLok ne tourne pas. Lance-le depuis Services, ou : sc start OffLok (en administrateur)",
 	"err.not-running.macos":   "offlokd ne tourne pas. Lance-le avec : sudo /usr/local/libexec/offlok/offlokd install",
 	"done":                    "C'est fait.",
@@ -195,7 +200,8 @@ var fr = map[string]string{
 
   updates on | off          chercher une nouvelle version une fois par jour sur GitHub, qui voit alors l'adresse de cet ordinateur
   update                    télécharger la nouvelle version, vérifier sa signature et l'installer
-
+`,
+	"usage.polkit": `
   --polkit devant une commande demande le mot de passe administrateur dans la session du bureau, au lieu de sudo.
 `,
 }

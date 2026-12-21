@@ -121,6 +121,28 @@ The milestones of [PLAN.md](PLAN.md), ticked as they land.
 - [x] Android (0.6.4): before Android first asks for the VPN, the window says what it does, to accept or not
       (Google Play's prominent disclosure), in every version
 
+## Windows on real networks (0.6.8, after the audits of 2026-12-21)
+
+- [x] Unbound's remote control, both ends with a certificate, its keys root's (SYSTEM's) and Unbound's alone: a new
+      configuration taken in place, its cache kept, on Windows too; the cache emptied leaving the network's DNS
+- [x] A new mode (recursion to the network's DNS) restarts an Unbound without remote control at once: the self-test
+      no longer asks the one that just failed, and the DNS no longer goes back and forth every minute on a poor
+      Wi-Fi
+- [x] After a failure, 1, 2, 5 then 10 minutes before taking the DNS again, at once on a new network; 30 seconds of
+      grace after a network change; the self-test every 30 seconds when nothing changes
+- [x] Windows: the service restarted after a stop with an error, the DNS given back when offlokd gives up, damaged
+      settings set aside, the local channel's name taken by someone no longer stopping OffLok
+- [x] Windows: local names never asked to a public resolver set by hand; no link-local server without its zone; a
+      DNS changed while OffLok runs becomes the interface's own
+- [x] Windows: the interfaces read in one call per look, their DNS every 30 seconds; the front keeps its sockets to
+      Unbound and waits 4 seconds, not 10
+- [x] Windows: the pipe's deadlines on the client's end too, a pipe of the caller's own refused; the tray app started
+      without administrator rights at the end of the install; messages without sudo nor polkit
+- [x] Blocking lists downloaded once names resolve, again after 2, 5 and 15 minutes when that failed
+- [ ] Decisions waiting for the maintainer: the pause and malicious sites; a watchdog outside offlokd; checking the
+      original DNS; forwarding when recursion struggles; CNAME cloaking; Firefox's canary domain; trust anchor
+      signalling; VPN adapters
+
 ## 8. Later
 
 - [ ] iOS (Network Extension), Apple Developer account, signed `.pkg`

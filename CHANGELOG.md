@@ -2,6 +2,33 @@
 
 What changes from one OffLok release to the next. Each release's notes on GitHub start with its section here.
 
+## 0.6.8
+
+- **Windows: on a poor Wi-Fi, the DNS no longer goes back and forth every minute.** When recursion struggled, OffLok
+  moved to the network's DNS, but the restart of Unbound this needs was put off, and the check of the new mode asked
+  the old Unbound, which failed: OffLok gave the DNS back to Windows, and took it again a minute later. A new mode
+  now takes effect at once. After a failure, OffLok waits 1, then 2, 5 and 10 minutes before taking the DNS again
+  (at once on a new network), and a check failing in the 30 seconds after a network change is tried again.
+- **Unbound keeps its cache** when its configuration changes (a new network, the fallback and back), through its
+  remote control, on 127.0.0.1 with certificates only root (SYSTEM) and Unbound may read. On Windows, Unbound is
+  no longer restarted at each change. Leaving the fallback to the network's DNS still empties the cache.
+- **Windows: OffLok starts again after a failed start**, not only after a crash; an offlokd that gives up gives
+  the DNS back; damaged settings are set aside (`settings.json.bad`) instead of stopping OffLok at every boot;
+  another program holding the local channel's name no longer stops OffLok.
+- **Windows: local names (.lan, .home, the reverse of 192.168...) never go to a public resolver** set by hand
+  before OffLok, only to the network's own DNS; link-local servers without their interface are left out.
+- **Windows: a DNS you set on a connection while OffLok runs is kept** as that connection's own, and given back when
+  OffLok is off (it was set back to OffLok and forgotten).
+- **Windows: lighter at rest.** The network is read in one call instead of about twenty, every connection's DNS
+  every 30 seconds, and the self-test runs after a change and every 30 seconds instead of every 5; the front reuses
+  its sockets to Unbound and gives up on it after 4 seconds instead of 10.
+- **Windows:** the command and the tray app no longer wait for ever on an OffLok that does not answer, and talk only
+  to a channel of SYSTEM's or the administrators'; at the end of the install, the tray app starts without
+  administrator rights; messages no longer speak of sudo or polkit (nor of polkit on macOS).
+- **Blocking lists** are downloaded once names resolve (at boot, offlokd starts before the network), and tried again
+  after 2, 5 and 15 minutes when that failed, not an hour later; a failure takes one line of the log.
+- The window shows the network's DNS servers again.
+
 ## 0.6.7
 
 - **All platforms:** Go 1.27.5, with the fixes for GO-2026-7037, GO-2026-7038, GO-2026-7049, GO-2026-7051 and

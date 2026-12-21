@@ -92,7 +92,8 @@ func (s *service) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 				return false, 0
 			}
 		case err := <-done:
-			// serve gave up (Unbound missing, the pipe taken): the service manager's recovery restarts it.
+			// serve gave up (Unbound missing): the service manager's recovery restarts it, as it was told to for a
+			// stop with an error too (install).
 			cancel()
 			s.err = err
 			return false, 1
@@ -185,6 +186,11 @@ func install(stateDir string, args []string) error {
 	defer s.Close()
 	restart := mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: 2 * time.Second}
 	if err := s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 24*60*60); err != nil {
+		return fmt.Errorf("set the service's recovery: %w", err)
+	}
+	// Without this, Windows restarts a service that crashed but not one that stopped with an error (Unbound missing,
+	// unreadable settings at boot): OffLok would stay stopped until the next boot.
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
 		return fmt.Errorf("set the service's recovery: %w", err)
 	}
 	if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {

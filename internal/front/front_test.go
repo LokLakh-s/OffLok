@@ -1,8 +1,10 @@
 package front
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -145,5 +147,45 @@ func TestFrontPortTaken(t *testing.T) {
 	}
 	if s.Running() {
 		t.Error("nothing listens after a failed start")
+	}
+}
+
+// Queries at once, over the sockets the front keeps: each gets the answer to its own question.
+func TestFrontKeepsSocketsApart(t *testing.T) {
+	up, count := upstream(t)
+	addr := freeAddr(t)
+	s := &Server{Listen: []netip.AddrPort{addr}, Upstream: up}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	var wg sync.WaitGroup
+	errs := make(chan string, 200)
+	for i := range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("n%d.example.org.", i)
+			m := new(dns.Msg)
+			m.SetQuestion(name, dns.TypeA)
+			r, _, err := (&dns.Client{Net: "udp"}).Exchange(m, addr.String())
+			if err != nil || len(r.Answer) != 1 || r.Answer[0].Header().Name != name {
+				errs <- fmt.Sprintf("%s: %v %v", name, r, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+	if count.Load() != 200 {
+		t.Errorf("Unbound got %d queries", count.Load())
+	}
+	s.mu.Lock()
+	kept := len(s.idle)
+	s.mu.Unlock()
+	if kept == 0 || kept > idleConns {
+		t.Errorf("%d sockets kept", kept)
 	}
 }

@@ -42,6 +42,10 @@ type Config struct {
 	Forwarders []Forwarder
 	NetworkDNS []netip.Addr // the network's own resolvers, asked for LocalZones
 	LocalZones []string     // names only the network's DNS knows (search domains, .lan, private reverse zones)
+	// ControlPort, when set, opens Unbound's remote control on 127.0.0.1 at that port, with the server key and
+	// certificate in ControlDir (control.go).
+	ControlPort uint16
+	ControlDir  string
 }
 
 // unboundDefaultZones are local zones Unbound answers by itself (RFC 6303, RFC 8375). Forwarding one of them to the
@@ -99,6 +103,10 @@ type view struct {
 	ListenAddrs  []string
 	NetworkAddrs []string
 	Permissive   bool
+	ServerKey    string
+	ServerCert   string
+	ClientKey    string // Unbound never reads the client's files; unbound-checkconf wants them to exist
+	ClientCert   string
 }
 
 // Render returns the unbound.conf for c.
@@ -110,6 +118,23 @@ func Render(c Config) ([]byte, error) {
 	if c.Windows {
 		// Unbound takes forward slashes on Windows too, and never mistakes them for escapes.
 		v.Directory, v.TrustAnchorFile = filepath.ToSlash(c.Directory), filepath.ToSlash(c.TrustAnchorFile)
+	}
+	if c.ControlPort != 0 {
+		if c.ControlDir == "" {
+			return nil, errors.New("remote control without its keys' folder")
+		}
+		paths := []*string{&v.ServerKey, &v.ServerCert, &v.ClientKey, &v.ClientCert}
+		for i, name := range []string{ServerKeyFile, ServerCertFile, ClientKeyFile, ClientCertFile} {
+			*paths[i] = filepath.Join(c.ControlDir, name)
+			if c.Windows {
+				*paths[i] = filepath.ToSlash(*paths[i])
+			}
+		}
+		for _, p := range []string{v.ServerKey, v.ServerCert, v.ClientKey, v.ClientCert} {
+			if strings.ContainsAny(p, "\"\n") {
+				return nil, fmt.Errorf("unusable path for unbound's remote control: %q", p)
+			}
+		}
 	}
 	for _, a := range c.Listen {
 		if !a.IsLoopback() {
@@ -228,7 +253,18 @@ server:
 {{- end}}
 
 remote-control:
+{{- if .ControlPort}}
+    control-enable: yes
+    control-interface: 127.0.0.1
+    control-port: {{.ControlPort}}
+    control-use-cert: yes
+    server-key-file: "{{.ServerKey}}"
+    server-cert-file: "{{.ServerCert}}"
+    control-key-file: "{{.ClientKey}}"
+    control-cert-file: "{{.ClientCert}}"
+{{- else}}
     control-enable: no
+{{- end}}
 {{- range .LocalZoneSet}}
 
 forward-zone:

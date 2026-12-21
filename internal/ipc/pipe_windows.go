@@ -104,7 +104,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &pipeConn{File: os.NewFile(uintptr(h), l.name), h: h}, nil
+	return &pipeConn{deadlineFile: deadlineFile{File: os.NewFile(uintptr(h), l.name)}, h: h}, nil
 }
 
 // Close stops Accept, which waits in ConnectNamedPipe: a client of our own lets it return.
@@ -164,12 +164,11 @@ func pipePeer(h windows.Handle) (Peer, error) {
 	return Peer{PID: int(pid), Admin: (member && tok.IsElevated()) || isSystem}, nil
 }
 
-// pipeConn is the server's end of one client's pipe. Its handle does synchronous I/O, which no deadline reaches:
-// a deadline cancels the read or write under way from outside (CancelSynchronousIo on the thread doing it), so
-// that a client who connects and sends nothing does not hold offlokd's goroutine and handle for ever.
-type pipeConn struct {
+// deadlineFile is one end of a pipe whose handle does synchronous I/O, which no deadline reaches: a deadline
+// cancels the read or write under way from outside (CancelSynchronousIo on the thread doing it), so that the other
+// end connecting and then sending nothing, or never answering, holds no goroutine and handle for ever.
+type deadlineFile struct {
 	*os.File
-	h windows.Handle
 
 	mu       sync.Mutex
 	deadline time.Time
@@ -177,28 +176,15 @@ type pipeConn struct {
 	thread   windows.Handle // the thread in Read or Write, 0 when none
 }
 
-// Close lets the client read everything written before the pipe goes, within the deadline: FlushFileBuffers waits
-// until the client has read it all, and a client that never reads would otherwise hold the connection for ever.
-func (c *pipeConn) Close() error {
-	_, _ = c.io(func() (int, error) { return 0, windows.FlushFileBuffers(c.h) })
-	c.mu.Lock()
-	if c.timer != nil {
-		c.timer.Stop()
-	}
-	c.mu.Unlock()
-	_ = windows.DisconnectNamedPipe(c.h)
-	return c.File.Close()
-}
-
-func (c *pipeConn) Read(b []byte) (int, error) {
+func (c *deadlineFile) Read(b []byte) (int, error) {
 	return c.io(func() (int, error) { return c.File.Read(b) })
 }
-func (c *pipeConn) Write(b []byte) (int, error) {
+func (c *deadlineFile) Write(b []byte) (int, error) {
 	return c.io(func() (int, error) { return c.File.Write(b) })
 }
 
 // io runs one read or write on this goroutine's own thread, which the deadline's timer can then cancel.
-func (c *pipeConn) io(f func() (int, error)) (int, error) {
+func (c *deadlineFile) io(f func() (int, error)) (int, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var th windows.Handle
@@ -225,7 +211,7 @@ func (c *pipeConn) io(f func() (int, error)) (int, error) {
 }
 
 // expire cancels the read or write under way. One that has not quite started yet is cancelled a moment later.
-func (c *pipeConn) expire() {
+func (c *deadlineFile) expire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.thread == 0 || c.deadline.IsZero() || time.Now().Before(c.deadline) {
@@ -236,7 +222,7 @@ func (c *pipeConn) expire() {
 	}
 }
 
-func (c *pipeConn) SetDeadline(t time.Time) error {
+func (c *deadlineFile) SetDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.deadline = t
@@ -250,10 +236,34 @@ func (c *pipeConn) SetDeadline(t time.Time) error {
 	return nil
 }
 
-func (c *pipeConn) LocalAddr() net.Addr                { return pipeAddr(c.Name()) }
-func (c *pipeConn) RemoteAddr() net.Addr               { return pipeAddr(c.Name()) }
-func (c *pipeConn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
-func (c *pipeConn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
+func (c *deadlineFile) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
+func (c *deadlineFile) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
+
+func (c *deadlineFile) stopTimer() {
+	c.mu.Lock()
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.mu.Unlock()
+}
+
+func (c *deadlineFile) LocalAddr() net.Addr  { return pipeAddr(c.Name()) }
+func (c *deadlineFile) RemoteAddr() net.Addr { return pipeAddr(c.Name()) }
+
+// pipeConn is the server's end of one client's pipe.
+type pipeConn struct {
+	deadlineFile
+	h windows.Handle
+}
+
+// Close lets the client read everything written before the pipe goes, within the deadline: FlushFileBuffers waits
+// until the client has read it all, and a client that never reads would otherwise hold the connection for ever.
+func (c *pipeConn) Close() error {
+	_, _ = c.io(func() (int, error) { return 0, windows.FlushFileBuffers(c.h) })
+	c.stopTimer()
+	_ = windows.DisconnectNamedPipe(c.h)
+	return c.File.Close()
+}
 
 // peerOf identifies the client; Windows allows it only once the request was read from the pipe.
 func peerOf(c net.Conn) (Peer, error) {
@@ -269,13 +279,14 @@ type pipeAddr string
 func (a pipeAddr) Network() string { return "pipe" }
 func (a pipeAddr) String() string  { return string(a) }
 
-type clientConn struct{ *os.File }
+// clientConn is the offlok command's or the tray app's end: ipc.Call's deadlines hold there too, so that an offlokd
+// that accepts and never answers does not hang them.
+type clientConn struct{ deadlineFile }
 
-func (c clientConn) LocalAddr() net.Addr                { return pipeAddr(c.Name()) }
-func (c clientConn) RemoteAddr() net.Addr               { return pipeAddr(c.Name()) }
-func (c clientConn) SetDeadline(t time.Time) error      { return nil }
-func (c clientConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c clientConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *clientConn) Close() error {
+	c.stopTimer()
+	return c.File.Close()
+}
 
 func dial(name string) (net.Conn, error) {
 	deadline := time.Now().Add(2 * time.Second)
@@ -286,7 +297,7 @@ func dial(name string) (net.Conn, error) {
 				f.Close()
 				return nil, err
 			}
-			return clientConn{f}, nil
+			return &clientConn{deadlineFile{File: f}}, nil
 		}
 		switch {
 		case errors.Is(err, windows.ERROR_FILE_NOT_FOUND):
@@ -301,7 +312,8 @@ func dial(name string) (net.Conn, error) {
 
 // checkServer makes sure the pipe is offlokd's: while offlokd is not running (a restart, before the service starts
 // at boot), any user may create a pipe of that name. Its owner is whoever made it, which nobody can forge: SYSTEM
-// (the service), the administrators (offlokd run by hand, elevated), or this caller itself.
+// (the service) or the administrators (offlokd run by hand, elevated). Never the caller itself: another program of
+// the same user could then pose as offlokd to the tray app, or to the command run elevated.
 func checkServer(h windows.Handle) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
@@ -312,9 +324,6 @@ func checkServer(h windows.Handle) error {
 		return err
 	}
 	if owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
-		return nil
-	}
-	if me, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil && owner.Equals(me.User.Sid) {
 		return nil
 	}
 	return fmt.Errorf("%s belongs to %s, not to offlokd: another program took its name", DefaultSocket, owner)

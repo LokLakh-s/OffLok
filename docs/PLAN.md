@@ -99,7 +99,15 @@ offlokd generates the configuration from a template; nobody edits it by hand. Th
 - keeps the root trust anchor in a writable `auto-trust-anchor-file`, so that Unbound follows key rollovers itself
   (RFC 5011);
 - turns on `prefetch`, serve-stale (RFC 8767) and aggressive NSEC (RFC 8198);
-- writes no query log.
+- writes no query log;
+- opens Unbound's **remote control** on `127.0.0.1` (0.6.8), the port next to its DNS one, both ends with a
+  certificate as `unbound-control-setup` makes them (offlokd makes them itself, ECDSA P-256). offlokd has Unbound
+  take a new configuration through it (`reload_keep_cache`): in place, its cache kept, on Windows too, which has no
+  SIGHUP. Leaving the fallback to the network's DNS, whose answers Unbound does not check (permissive mode), empties
+  the cache (`reload`); a new network's DNS empties the local zones alone (`flush_zone`). The server key can sign
+  clients, so both keys stay in a `control` folder root alone may read (0700; on Windows SYSTEM, the administrators
+  and LocalService, never users). An Unbound before 1.17.1 reloads and empties its cache; one that does not come up
+  with its remote control (its port taken, a security policy) runs without it until offlokd restarts, as before 0.6.8.
 
 **Proposed: a local copy of the root zone** (RFC 8806, Unbound's `auth-zone` for `.`), with a fallback to the root
 servers. TLD lookups then need no root round trip, and resolution keeps going if the root servers are unreachable
@@ -133,9 +141,12 @@ platform*).
 
   `.local` belongs to mDNS: OffLok leaves it to the OS.
 - **VPNs.** Domains a VPN declares go to the VPN's DNS (details per OS: *To verify*).
-- **Self-test** after every change: the root zone's SOA through OffLok's front on `127.0.0.1`, DNSSEC-validated
-  (AD) except in the fallback to the network's DNS. If it fails: restore the saved settings, go red, and tell the
-  user. A name with deliberately broken DNSSEC (`dnssec-failed.org`) is checked by the integration tests of every
+- **Self-test** after every change, and every 30 seconds otherwise: the root zone's SOA through OffLok's front on
+  `127.0.0.1`, DNSSEC-validated (AD) except in the fallback to the network's DNS. If it fails: restore the saved
+  settings, go red, and tell the user; take the DNS again after 1 minute, then 2, 5 and 10 at each failure in a row
+  (0.6.8: on a network where OffLok cannot work, the DNS no longer goes back and forth every minute), at once on a
+  new network. In the 30 seconds after a network change (a Wi-Fi roaming between a box and its repeater, a boot), a
+  failing self-test is tried again at the next look rather than counted. A name with deliberately broken DNSSEC (`dnssec-failed.org`) is checked by the integration tests of every
   platform, not by the self-test, which would then depend on someone else's test domain and tell them every user's
   address.
 - **Off.** "Turn OffLok off" restores the original settings until the user turns it back on. "Pause blocking"
@@ -245,10 +256,18 @@ platform*).
   on every interface that is up, a new one (Wi-Fi switch, VPN) set as soon as it shows. Each interface's original
   is saved first: empty means automatic (DHCP, router advertisements), which an empty setting gives back. The
   uninstall restores every saved interface, connected or not. The network's DNS, for the fallback, comes from the
-  registry (`DhcpNameServer`, `Dhcpv6DNSServers`) and from the static servers saved.
+  registry (`DhcpNameServer`, `Dhcpv6DNSServers`) and from the static servers saved. A saved static server with a
+  public address (a public resolver set by hand) serves the fallback only, never the local names, which only the
+  network's DNS knows (0.6.8). A DNS someone sets on an interface while OffLok runs (by hand, a VPN client) becomes
+  its original, given back when OffLok is off, and the log says so (0.6.8; before, it was set back to OffLok and
+  forgotten). The interfaces are read in one `GetAdaptersAddresses` call per look, every interface's DNS settings
+  and the registry every 30 seconds, at once when the interfaces change.
 - **Service:** `OffLok`, started at boot, run as SYSTEM (`golang.org/x/sys/windows/svc`), restarted 2 seconds
-  after a crash by the service manager. Unbound runs in a job object that kills it when offlokd goes. Windows has
-  no SIGHUP: a new configuration restarts Unbound. **Unbound runs as LocalService** (2026-11-14; Linux drops it to
+  after a crash by the service manager, and after a stop with an error too (`FailureActionsOnNonCrashFailures`,
+  0.6.8: Unbound missing at boot). An offlokd that gives up gives the DNS back first, except in strict mode.
+  Damaged settings are set aside (`settings.json.bad`) and OffLok starts from the defaults. Unbound runs in a job
+  object that kills it when offlokd goes. Windows has no SIGHUP: a new configuration goes through Unbound's remote
+  control, and restarts Unbound only without it. **Unbound runs as LocalService** (2026-11-14; Linux drops it to
   `unbound`, macOS to `_offlok`), not as SYSTEM: a flaw in Unbound, which reads what any server on the internet
   sends, gives no one SYSTEM. offlokd logs on as LocalService (`LogonUser`) and starts Unbound with that token,
   suspended until it is in the job, with the desktop `""`: NLnet Labs' `unbound.exe` imports USER32, which fails
@@ -262,9 +281,11 @@ platform*).
   reads the caller's token by impersonating it: an administrator is an elevated member of Administrators. The
   tray app, refused, runs the command again through `offlok.exe --raw` elevated, so Windows shows UAC's prompt
   (polkit's place on Linux). The pipe's handles do synchronous I/O, which no deadline reaches: a deadline cancels
-  the read or write under way (`CancelSynchronousIo`). While offlokd is not running, any user may create a pipe of
-  that name: the command and the tray app talk to it only when it belongs to SYSTEM, the administrators or
-  themselves.
+  the read or write under way (`CancelSynchronousIo`), on both ends (0.6.8: the command and the tray app no longer
+  wait for ever on an offlokd that does not answer). While offlokd is not running, any user may create a pipe of
+  that name: the command and the tray app talk to it only when it belongs to SYSTEM or the administrators, and
+  offlokd, finding the name taken, runs without its channel and tries again every 30 seconds. Another offlokd is
+  told apart by a `Global\` mutex, which only a service or an administrator can create.
 - **OffLok's folder in ProgramData is offlokd's alone.** ProgramData lets every user create folders: a user who
   made `C:\ProgramData\OffLok` (or something in it) first could change what offlokd, as SYSTEM, reads and
   writes there, Unbound's configuration included. At install and at every start, offlokd removes links and

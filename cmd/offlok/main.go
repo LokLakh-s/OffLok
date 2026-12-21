@@ -42,10 +42,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	req.Interactive = interactive
 	switch {
 	case !ok:
-		fmt.Fprint(stderr, i18n.T(lang, "usage"))
+		fmt.Fprint(stderr, usage(lang))
 		return 2
 	case req.Cmd == "help":
-		fmt.Fprint(stdout, i18n.T(lang, "usage"))
+		fmt.Fprint(stdout, usage(lang))
 		return 0
 	case req.Cmd == "version":
 		fmt.Fprintln(stdout, version)
@@ -124,7 +124,7 @@ func printCheck(w io.Writer, lang string, data []byte) {
 	case c.Paused:
 		fmt.Fprintln(w, i18n.T(lang, "check.paused", c.Name, c.Match.Source))
 	default:
-		fmt.Fprintln(w, i18n.T(lang, "check.blocked", c.Name, i18n.T(lang, "cat."+string(c.Match.Category)), c.Match.Source, c.Match.Entry))
+		fmt.Fprintln(w, i18n.T(lang, blockedKey, c.Name, i18n.T(lang, "cat."+string(c.Match.Category)), c.Match.Source, c.Match.Entry))
 	}
 }
 
@@ -228,4 +228,12 @@ func printStatus(w io.Writer, lang string, st daemon.Status) {
 		// Pad by characters, not bytes: French labels have accents.
 		fmt.Fprintf(w, "  %s%s %s\n", label, strings.Repeat(" ", max(0, 25-utf8.RuneCountInString(label))), row[1])
 	}
+}
+
+// usage is the help, with the line on polkit where there is polkit.
+func usage(lang string) string {
+	if usagePolkit {
+		return i18n.T(lang, "usage") + i18n.T(lang, "usage.polkit")
+	}
+	return i18n.T(lang, "usage")
 }

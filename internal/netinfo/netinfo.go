@@ -15,29 +15,26 @@ type iface struct {
 	addrs []netip.Addr
 }
 
-func interfaces() []iface {
-	list, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	var out []iface
-	for _, i := range list {
-		it := iface{name: i.Name, up: i.Flags&net.FlagUp != 0, loop: i.Flags&net.FlagLoopback != 0}
-		addrs, _ := i.Addrs()
-		for _, a := range addrs {
-			if p, err := netip.ParsePrefix(a.String()); err == nil {
-				it.addrs = append(it.addrs, p.Addr())
-			}
-		}
-		out = append(out, it)
-	}
-	return out
+// Snapshot is what offlokd reads of the interfaces at each look, in one pass over them.
+type Snapshot struct {
+	Fingerprint string       // see Fingerprint
+	Loopback    []netip.Addr // see Loopback
+}
+
+// Read reads the interfaces once for both the fingerprint and the loopback addresses. On Windows that is one
+// system call: Go's net.Interfaces then Addrs per interface asks Windows for every adapter's details again for each
+// interface, some twenty times a look on a machine with Hyper-V, WSL and VPN adapters.
+func Read() Snapshot {
+	list := interfaces()
+	return Snapshot{Fingerprint: fingerprint(list), Loopback: loopback(list)}
 }
 
 // Loopback returns the addresses OffLok listens on: 127.0.0.1, and ::1 when IPv6 is enabled on the loopback.
-func Loopback() []netip.Addr {
+func Loopback() []netip.Addr { return loopback(interfaces()) }
+
+func loopback(list []iface) []netip.Addr {
 	out := []netip.Addr{netip.MustParseAddr("127.0.0.1")}
-	for _, i := range interfaces() {
+	for _, i := range list {
 		if i.loop && slices.Contains(i.addrs, netip.IPv6Loopback()) {
 			return append(out, netip.IPv6Loopback())
 		}
@@ -58,9 +55,11 @@ func HasIPv6Route() bool {
 }
 
 // Fingerprint changes whenever an interface goes up or down or its addresses change: the sign of a new network.
-func Fingerprint() string {
+func Fingerprint() string { return fingerprint(interfaces()) }
+
+func fingerprint(list []iface) string {
 	var parts []string
-	for _, i := range interfaces() {
+	for _, i := range list {
 		if !i.up || i.loop {
 			continue
 		}

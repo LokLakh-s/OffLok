@@ -38,7 +38,8 @@ VIAddVersionKey "LegalCopyright" "MIT, LokLakh"
 !define MUI_ICON "${STAGE}\offlok.ico"
 !define MUI_UNICON "${STAGE}\offlok.ico"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\offlok-desktop.exe"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchTray
 !insertmacro MUI_PAGE_LICENSE "${STAGE}\LICENSE.txt"
 Page custom NoticePage NoticeLeave
 !insertmacro MUI_PAGE_INSTFILES
@@ -82,6 +83,12 @@ FunctionEnd
 
 ; What OffLok changes and sends, with the update check's box, before the first install. An upgrade keeps the
 ; settings it has: the page is skipped. A silent install shows no page and keeps the check on.
+; The installer runs as an administrator, and a program it starts would too: explorer.exe starts the tray app as
+; the signed-in user instead, without administrator rights, as at each sign-in.
+Function LaunchTray
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\offlok-desktop.exe"'
+FunctionEnd
+
 Function NoticePage
   SetShellVarContext all
   ${If} ${FileExists} "$APPDATA\OffLok\settings.json"

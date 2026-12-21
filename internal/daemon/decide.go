@@ -50,9 +50,9 @@ func decide(s situation) decision {
 		return d
 	case s.settings.Strict && !s.signin:
 		return decision{state: StrictBlocked, mode: unbound.Recursive}
-	case len(s.network.Servers) > 0:
+	case len(s.network.Fallback()) > 0:
 		d := decision{state: FallbackNetwork, mode: unbound.ForwardNetwork}
-		for _, a := range s.network.Servers {
+		for _, a := range s.network.Fallback() {
 			d.forwarders = append(d.forwarders, unbound.Forwarder{Addr: netip.AddrPortFrom(a, 53)})
 		}
 		return d
@@ -61,14 +61,18 @@ func decide(s situation) decision {
 	}
 }
 
-// usable keeps the network servers Unbound can be pointed at: link-local addresses with a zone (fe80::1%eth0) are
-// left out, Unbound's forward-addr takes no interface scope.
+// usable keeps the network servers Unbound can be pointed at: link-local addresses are left out, Unbound's
+// forward-addr takes no interface scope (fe80::1%eth0), and without one (as Windows gives DHCPv6's) the address
+// means nothing.
 func usable(n sysdns.Network) sysdns.Network {
-	out := sysdns.Network{Domains: n.Domains}
-	for _, a := range n.Servers {
-		if a.Zone() == "" {
-			out.Servers = append(out.Servers, a.Unmap())
+	keep := func(list []netip.Addr) []netip.Addr {
+		var out []netip.Addr
+		for _, a := range list {
+			if a.Zone() == "" && !a.Unmap().IsLinkLocalUnicast() {
+				out = append(out, a.Unmap())
+			}
 		}
+		return out
 	}
-	return out
+	return sysdns.Network{Servers: keep(n.Servers), Domains: n.Domains, Manual: keep(n.Manual)}
 }

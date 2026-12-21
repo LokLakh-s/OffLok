@@ -57,6 +57,40 @@ Check 'Unbound runs as LocalService, not SYSTEM' { $owner.Domain -eq 'NT AUTHORI
 Check 'Unbound keeps the root trust anchor itself (it may write root.key)' {
     Wait-Until 60 { (Get-Content "$env:ProgramData\OffLok\unbound\keys\root.key" -Raw) -match 'autotrust trust anchor file' }
 }
+# Windows restarts a service that crashed; told so, also one that stopped with an error (Unbound missing at boot).
+Check 'the service is restarted after any failure, a crash or not' {
+    (sc.exe qfailureflag OffLok | Out-String) -match 'NON_CRASH_FAILURES\s*:\s*TRUE'
+}
+Check "Unbound's remote control is open, on 127.0.0.1 only" {
+    $conf = Get-Content "$env:ProgramData\OffLok\unbound\unbound.conf" -Raw
+    $conf -match 'control-enable: yes' -and $conf -match 'control-interface: 127\.0\.0\.1' -and $conf -match 'control-use-cert: yes'
+}
+# Its keys would let whoever reads them command Unbound: users, who may read the rest of the folder (the log), not.
+Check "users cannot read the remote control's keys" {
+    $acl = Get-Acl "$env:ProgramData\OffLok\unbound\control\unbound_server.key"
+    -not @($acl.Access | Where-Object { $_.IdentityReference -match 'Users|Everyone|Authenticated' })
+}
+
+# A DNS set by hand while OffLok runs becomes the interface's own: OffLok points it at itself again, and turning it
+# off would give that one back. Then back by hand to what it had, which the uninstall must give back.
+$nic = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notlike 'Loopback*' -and $_.ServerAddresses -contains '127.0.0.1' })[0]
+$guid = (Get-NetAdapter -InterfaceIndex $nic.InterfaceIndex).InterfaceGuid
+$state = "$env:ProgramData\OffLok\interfaces.json"
+$own = (Get-Content $state -Raw | ConvertFrom-Json).$guid.v4
+Set-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -ServerAddresses 192.0.2.53
+Check 'a DNS set by hand: OffLok points the interface at itself again' {
+    Wait-Until 60 { (Get-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -AddressFamily IPv4).ServerAddresses -contains '127.0.0.1' }
+}
+Check '... and keeps the one set by hand as its own' { (Get-Content $state -Raw | ConvertFrom-Json).$guid.v4 -eq '192.0.2.53' }
+if ($own) {
+    Set-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -ServerAddresses ($own -split ',')
+} else {
+    Set-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -ResetServerAddresses
+}
+Check '... and so with what it had before, set back by hand' {
+    Wait-Until 60 { ((Get-Content $state -Raw | ConvertFrom-Json).$guid.v4 -eq $own) -and
+        ((Get-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -AddressFamily IPv4).ServerAddresses -contains '127.0.0.1') }
+}
 
 & $offlok block ads on | Out-Null
 Check 'ads: the list is downloaded' { Wait-Until 90 { (& $offlok status) -match 'ads \(\d{5,} names\)' } }
@@ -70,6 +104,7 @@ Check 'check names the list' { (& $offlok check doubleclick.net) -match 'AdGuard
 # The root servers cut off by the firewall: the personal DNS-over-TLS resolver, whose certificate Unbound checks
 # against Windows's store, as LocalService. The firewall's state comes back as it was.
 Check 'a DNS-over-TLS resolver is set' { (& $offlok dot dns.quad9.net) -and $LASTEXITCODE -eq 0 }
+$unboundPid = (Get-Process unbound).Id
 $profiles = Get-NetFirewallProfile | Select-Object Name, Enabled
 Set-NetFirewallProfile -All -Enabled True
 foreach ($proto in 'UDP', 'TCP') {
@@ -81,12 +116,15 @@ Check 'the root cut off: through the DNS-over-TLS resolver' {
 }
 "# $((& $offlok status) -join ' | ')"
 Check 'resolves through it' { Wait-Until 30 { [bool](Resolve-DnsName example.org -Type A -Server 127.0.0.1 -DnsOnly) } }
+# Through its remote control, Unbound takes the new configuration in place: same process, its cache kept.
+Check 'the fallback did not restart Unbound' { (Get-Process unbound).Id -eq $unboundPid }
 Get-NetFirewallRule -DisplayName 'OffLok test: no * DNS out' | Remove-NetFirewallRule
 foreach ($p in $profiles) { Set-NetFirewallProfile -Name $p.Name -Enabled $p.Enabled }
 & $offlok dot none | Out-Null
 Check 'the root back, no resolver set: as before' {
     Wait-Until 120 { $st = & $offlok status; ($st -match '^(On|Fallback):') -and -not ($st -match 'using your DNS-over-TLS') }
 }
+Check '... still without restarting Unbound' { (Get-Process unbound).Id -eq $unboundPid }
 
 Start-Process (Join-Path $dir 'offlok-desktop.exe') -ArgumentList '--hidden'
 Start-Sleep -Seconds 8

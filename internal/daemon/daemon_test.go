@@ -65,10 +65,25 @@ func TestDecide(t *testing.T) {
 	}
 }
 
-func TestUsableDropsZonedAddresses(t *testing.T) {
-	n := usable(sysdns.Network{Servers: []netip.Addr{netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("::ffff:192.168.1.1")}})
+func TestUsableDropsLinkLocalAddresses(t *testing.T) {
+	n := usable(sysdns.Network{Servers: []netip.Addr{netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("fe80::2"),
+		netip.MustParseAddr("::ffff:192.168.1.1")}})
 	if len(n.Servers) != 1 || n.Servers[0] != netip.MustParseAddr("192.168.1.1") {
 		t.Errorf("%+v", n.Servers)
+	}
+}
+
+// A public resolver set by hand serves the fallback, never the network's own names: those go to the box alone.
+func TestManualServersFallBackOnly(t *testing.T) {
+	quad := netip.MustParseAddr("9.9.9.9")
+	n := sysdns.Network{Servers: box.Servers, Domains: box.Domains, Manual: []netip.Addr{quad}}
+	d := decide(situation{settings: settings.Default(), network: n})
+	if d.state != FallbackNetwork || len(d.forwarders) != 2 || d.forwarders[1].Addr.Addr() != quad {
+		t.Fatalf("fallback: %+v", d)
+	}
+	d = decide(situation{settings: settings.Default(), network: sysdns.Network{Manual: []netip.Addr{quad}}})
+	if d.state != FallbackNetwork {
+		t.Fatalf("a resolver set by hand alone still serves the fallback: %+v", d)
 	}
 }
 

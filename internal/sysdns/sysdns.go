@@ -11,13 +11,23 @@ import (
 
 // Network is what the network (DHCP, router advertisements, a VPN) provides for DNS.
 type Network struct {
-	Servers []netip.Addr
-	Domains []string // search and routing domains
+	Servers []netip.Addr `json:"servers"`
+	Domains []string     `json:"domains"` // search and routing domains
+	// Manual are public servers someone set by hand on an interface before OffLok (Windows): a fallback when the
+	// root is out of reach, as without OffLok, but never asked for the network's own names (.lan, the reverse of
+	// 192.168...), which only the network's DNS knows and which a public resolver has no business hearing.
+	Manual []netip.Addr `json:"manual,omitempty"`
 }
 
 // Equal reports whether n and o list the same servers and domains in the same order.
 func (n Network) Equal(o Network) bool {
-	return slices.Equal(n.Servers, o.Servers) && slices.Equal(n.Domains, o.Domains)
+	return slices.Equal(n.Servers, o.Servers) && slices.Equal(n.Domains, o.Domains) && slices.Equal(n.Manual, o.Manual)
+}
+
+// Fallback lists every server Unbound may forward to when the root is out of reach: the network's, then those set
+// by hand.
+func (n Network) Fallback() []netip.Addr {
+	return append(slices.Clone(n.Servers), n.Manual...)
 }
 
 // Backend is one way of setting the system DNS.
@@ -50,6 +60,11 @@ type Warner interface {
 // machine's interfaces change.
 type Paced interface {
 	CheckEvery() time.Duration
+}
+
+// Logger is a backend with things to tell in offlokd's log (Windows: a DNS someone changed while OffLok ran).
+type Logger interface {
+	SetLog(func(string))
 }
 
 // Flusher is a backend whose resolver keeps a cache of its own (systemd-resolved): emptied when the blocking
@@ -87,11 +102,14 @@ func ParseResolvConf(content string) Network {
 
 // WithoutLoopback drops loopback servers: they are OffLok itself or another local resolver, never the network's.
 func (n Network) WithoutLoopback() Network {
-	out := Network{Domains: n.Domains}
-	for _, a := range n.Servers {
-		if !a.IsLoopback() && !a.IsUnspecified() {
-			out.Servers = append(out.Servers, a)
+	keep := func(list []netip.Addr) []netip.Addr {
+		var out []netip.Addr
+		for _, a := range list {
+			if !a.IsLoopback() && !a.IsUnspecified() {
+				out = append(out, a)
+			}
 		}
+		return out
 	}
-	return out
+	return Network{Servers: keep(n.Servers), Domains: n.Domains, Manual: keep(n.Manual)}
 }

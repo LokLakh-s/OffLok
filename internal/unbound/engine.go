@@ -18,4 +18,14 @@ type Engine interface {
 	Stop(timeout time.Duration) error
 }
 
-var _ Engine = (*Process)(nil)
+// Controlled is an Engine that may reload in place and keep its cache, and empty its cache for one zone (Unbound's
+// remote control). Both return ErrNoReload when it cannot.
+type Controlled interface {
+	ReloadKeepCache() error
+	FlushZone(zone string) error
+}
+
+var (
+	_ Engine     = (*Process)(nil)
+	_ Controlled = (*Process)(nil)
+)

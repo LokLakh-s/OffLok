@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -23,15 +24,17 @@ import (
 // back.
 type Windows struct {
 	StatePath string
-}
-
-// The original static servers of one interface; "" means automatic (DHCP, router advertisements).
-type ifaceDNS struct {
-	V4 string `json:"v4"`
-	V6 string `json:"v6"`
+	Log       func(string) // tells of a DNS someone changed while OffLok ran; nil: silent
 }
 
 func (w *Windows) Name() string { return "Windows" }
+
+// SetLog makes w tell offlokd's log of what it does on its own.
+func (w *Windows) SetLog(log func(string)) { w.Log = log }
+
+// CheckEvery: reading every adapter's DNS and the registry at each look (5 seconds) cost more than it is worth. A
+// change of the interfaces reads them at once.
+func (*Windows) CheckEvery() time.Duration { return 30 * time.Second }
 
 var (
 	iphlpapi                     = windows.NewLazySystemDLL("iphlpapi.dll")
@@ -192,14 +195,19 @@ func (w *Windows) Apply(servers []netip.Addr) error {
 	v4, v6 := split(servers)
 	var errs []error
 	for _, a := range list {
-		if _, ok := saved[a.name]; !ok {
-			cur4, err4 := getNameServer(a.guid, false)
-			cur6, err6 := getNameServer(a.guid, true)
-			if err4 != nil || err6 != nil {
-				errs = append(errs, fmt.Errorf("%s: read its DNS: %v", a.name, errors.Join(err4, err6)))
-				continue
+		cur4, err4 := getNameServer(a.guid, false)
+		cur6, err6 := getNameServer(a.guid, true)
+		if err4 != nil || err6 != nil {
+			errs = append(errs, fmt.Errorf("%s: read its DNS: %v", a.name, errors.Join(err4, err6)))
+			continue
+		}
+		orig, ok := saved[a.name]
+		if now, changed := current(orig, ok, cur4, cur6, v4, v6); changed {
+			if ok && w.Log != nil {
+				w.Log(fmt.Sprintf("the DNS of %s was changed to %s: kept as its own, given back when OffLok is off",
+					a.name, describe(now)))
 			}
-			saved[a.name] = ifaceDNS{V4: savedServers(cur4), V6: savedServers(cur6)}
+			saved[a.name] = now
 			if err := w.save(saved); err != nil {
 				return err
 			}
@@ -268,7 +276,8 @@ func (w *Windows) Restore() error {
 }
 
 // Network gives the servers the network provides (DHCP's, kept by Windows in the registry, and the static ones each
-// interface had before OffLok) and the interfaces' DNS suffixes.
+// interface had before OffLok) and the interfaces' DNS suffixes. A static server with a public address (a public
+// resolver set by hand) is Manual: a fallback, never asked for the network's own names.
 func (w *Windows) Network() (Network, error) {
 	saved, _ := w.load()
 	list, err := adapters()
@@ -278,8 +287,14 @@ func (w *Windows) Network() (Network, error) {
 	var n Network
 	add := func(s string) {
 		for _, f := range strings.FieldsFunc(savedServers(s), func(r rune) bool { return r == ',' }) {
-			if a, err := netip.ParseAddr(f); err == nil && !slices.Contains(n.Servers, a) {
+			a, err := netip.ParseAddr(f)
+			if err != nil || slices.Contains(n.Servers, a) || slices.Contains(n.Manual, a) {
+				continue
+			}
+			if onNetwork(a) {
 				n.Servers = append(n.Servers, a)
+			} else {
+				n.Manual = append(n.Manual, a)
 			}
 		}
 	}
@@ -290,7 +305,7 @@ func (w *Windows) Network() (Network, error) {
 		}
 		if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\`+a.name, registry.QUERY_VALUE); err == nil {
 			if v, _, err := k.GetStringValue("DhcpNameServer"); err == nil {
-				add(v)
+				addNetwork(&n, v)
 			}
 			if v, _, err := k.GetStringValue("DhcpDomain"); err == nil && v != "" && !slices.Contains(n.Domains, v) {
 				n.Domains = append(n.Domains, v)
@@ -312,6 +327,16 @@ func (w *Windows) Network() (Network, error) {
 		}
 	}
 	return n.WithoutLoopback(), nil
+}
+
+// addNetwork adds servers DHCP gave: the network's own, whatever their address.
+func addNetwork(n *Network, servers string) {
+	for _, f := range strings.FieldsFunc(savedServers(servers), func(r rune) bool { return r == ',' }) {
+		if a, err := netip.ParseAddr(f); err == nil && !slices.Contains(n.Servers, a) {
+			n.Servers = append(n.Servers, a)
+			n.Manual = slices.DeleteFunc(n.Manual, func(m netip.Addr) bool { return m == a })
+		}
+	}
 }
 
 // Detect returns the Windows backend.

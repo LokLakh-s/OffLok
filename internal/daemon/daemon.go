@@ -6,6 +6,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -38,15 +40,25 @@ import (
 
 const (
 	tick = 5 * time.Second
-	// Where Unbound cannot reload (Windows), a new configuration restarts it and empties its cache: it waits until
-	// the network has settled, as a Wi-Fi reconnection or a boot changes the network's DNS several times in a minute.
+	// Where Unbound cannot reload in place (no remote control, Android's library), a new configuration restarts it
+	// and empties its cache: when only the network's DNS changed, it waits until the network has settled, as a
+	// Wi-Fi reconnection or a boot changes the network's DNS several times in a minute.
 	restartSettle = 10 * time.Second
 	probeDirect   = time.Minute      // how often the root is checked while it answers
 	probeFallback = 15 * time.Second // and while it does not
-	retryAfter    = time.Minute      // wait after a failure before trying again
-	dotRefresh    = 24 * time.Hour
-	signinFor     = 5 * time.Minute // strict mode: how long "Sign in to this network" lets the network's DNS through
+	// selfTestEvery is how often OffLok checks that it answers while nothing changes; a change checks it at once.
+	selfTestEvery = 30 * time.Second
+	// settleGrace: a new network (a Wi-Fi roaming between a box and its repeater, a machine starting) may carry
+	// nothing for a few seconds. A self-test failing that soon is tried again at the next look, not a failure.
+	settleGrace = 30 * time.Second
+	failDecay   = 15 * time.Minute // failures older than this no longer lengthen the wait
+	dotRefresh  = 24 * time.Hour
+	signinFor   = 5 * time.Minute // strict mode: how long "Sign in to this network" lets the network's DNS through
 )
+
+// retryAfter is the wait after a failure before trying again, longer at each failure in a row: on a network where
+// OffLok cannot work, the system DNS does not go back and forth every minute.
+var retryAfter = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute}
 
 // Paths are where offlokd keeps its files.
 type Paths struct {
@@ -103,8 +115,20 @@ type Daemon struct {
 	// Owned by the loop goroutine.
 	ub        unbound.Engine
 	conf      []byte
-	pending   []byte    // a configuration Unbound must restart for, waiting for restartSettle
-	pendingAt time.Time // since when it has not changed
+	mode      unbound.Mode // the running Unbound's
+	netDNS    []netip.Addr // the network servers the running Unbound asks for zones
+	zoneSet   []string     // and those zones
+	pending   []byte       // a configuration Unbound must restart for, waiting for restartSettle
+	pendingAt time.Time    // since when it has not changed
+	control   *tls.Config  // the client side of Unbound's remote control; nil: none (no keys, Android, or it failed)
+	ctlPort   uint16       // the remote control's port, 0 when closed
+	loopback  []netip.Addr // the front's addresses, as the interfaces were last read
+	netAt     time.Time    // when the network last changed (offlokd's start counts)
+	failures  int          // in a row, which lengthen the wait (retryAfter)
+	failedAt  time.Time
+	testedAt  time.Time // the last self-test that passed
+	retest    bool      // something changed: the next look tests again
+	lastState State
 	front     *front.Server
 	serving   atomic.Pointer[front.Server] // the front, for Answer
 	listen    []netip.Addr                 // the front's
@@ -151,8 +175,11 @@ func DefaultRootServers() []netip.AddrPort {
 	return out
 }
 
-func (d *Daemon) keysDir() string  { return filepath.Join(d.Paths.Unbound, "keys") }
-func (d *Daemon) confPath() string { return filepath.Join(d.Paths.Unbound, "unbound.conf") }
+func (d *Daemon) keysDir() string { return filepath.Join(d.Paths.Unbound, "keys") }
+
+// controlDir holds the keys of Unbound's remote control, which root (SYSTEM) and Unbound alone may read.
+func (d *Daemon) controlDir() string { return filepath.Join(d.Paths.Unbound, "control") }
+func (d *Daemon) confPath() string   { return filepath.Join(d.Paths.Unbound, "unbound.conf") }
 
 // addr is the front's IPv4 address: what the system asks, what the self-test asks.
 func (d *Daemon) addr() netip.AddrPort {
@@ -191,6 +218,18 @@ func (d *Daemon) pickUnboundPort() uint16 {
 // Init loads the settings and prepares Unbound's directories and trust anchor.
 func (d *Daemon) Init() error {
 	s, err := settings.Load(d.Paths.Settings)
+	var syntax *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	if err != nil && (errors.As(err, &syntax) || errors.As(err, &typ)) {
+		// Damaged settings (a power cut while they were written, an edit by hand) must not keep OffLok from
+		// starting at every boot: they are set aside, for whoever wants to look, and OffLok starts from the defaults.
+		bad := d.Paths.Settings + ".bad"
+		if rerr := os.Rename(d.Paths.Settings, bad); rerr != nil {
+			return fmt.Errorf("%w; setting them aside: %v", err, rerr)
+		}
+		d.Log.Printf("settings: %v: set aside as %s, OffLok starts from the defaults", err, bad)
+		s, err = settings.Default(), nil
+	}
 	if err != nil {
 		return err
 	}
@@ -232,7 +271,50 @@ func (d *Daemon) Init() error {
 			}
 		}
 	}
+	if l, ok := d.Backend.(sysdns.Logger); ok {
+		l.SetLog(func(line string) { d.Log.Print(line) })
+	}
+	if d.Engine == nil {
+		d.initControl()
+	}
 	return nil
+}
+
+// initControl prepares the keys of Unbound's remote control. Without them, Unbound runs as before 0.6.8: each new
+// configuration empties its cache, and on Windows restarts it.
+func (d *Daemon) initControl() {
+	dir := d.controlDir()
+	if err := unbound.PrepareControlDir(dir); err != nil {
+		d.Log.Printf("unbound's remote control: %v; it runs without", err)
+		return
+	}
+	cfg, err := unbound.ControlKeys(dir)
+	if err != nil {
+		d.Log.Printf("unbound's remote control: its keys: %v; it runs without", err)
+		return
+	}
+	d.control = cfg
+}
+
+// pickControlPort returns a free port for Unbound's remote control, next to its DNS port; 0: none, it stays closed.
+func (d *Daemon) pickControlPort() uint16 {
+	if d.control == nil {
+		return 0
+	}
+	candidates := []uint16{d.ubPort + 1}
+	for _, p := range append([]uint16{d.UnboundPort}, d.UnboundSpare...) {
+		candidates = append(candidates, p+1)
+	}
+	for _, p := range candidates {
+		if p != 0 && p != d.ubPort && unbound.ControlPortFree(p) {
+			return p
+		}
+	}
+	return 0
+}
+
+func (d *Daemon) controlClient() *unbound.Control {
+	return &unbound.Control{Addr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), d.ctlPort), TLS: d.control}
 }
 
 // Run drives OffLok until ctx ends, then gives the system DNS back and stops Unbound.
@@ -244,6 +326,7 @@ func (d *Daemon) Run(ctx context.Context) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	defer d.turnOff()
+	d.netAt = time.Now()
 	if d.Lists != nil {
 		go d.listsLoop(ctx)
 	}
@@ -377,27 +460,35 @@ func (d *Daemon) setStatus(state State, errMsg, errCode string) {
 func (d *Daemon) step(ctx context.Context) {
 	s, changed := d.currentSettings()
 	if changed {
-		d.retryAt, d.nextProbe = time.Time{}, time.Time{}
+		d.retryAt, d.nextProbe, d.retest = time.Time{}, time.Time{}, true
 	}
 	if !s.Enabled {
 		d.turnOff()
 		d.setStatus(Off, "", "")
 		return
 	}
+	snap := netinfo.Read()
 	if time.Now().Before(d.retryAt) {
-		return
+		if d.fingerprint(snap) == d.netPrint {
+			return
+		}
+		d.retryAt = time.Time{} // a new network: what failed may have been the old one
 	}
 	if d.ub != nil && !d.ub.Running() {
 		d.Log.Print("unbound stopped unexpectedly")
 		_ = d.ub.Stop(0) // what it leaves behind: libunbound's sockets
 		d.ub, d.conf = nil, nil
 	}
-	d.observe(ctx, s)
+	d.observe(ctx, s, snap)
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		var dec decision
 		if dec, err = d.converge(ctx, s); err == nil {
 			d.setStatus(dec.state, "", "")
+			d.lastState = dec.state
+			if d.failures > 0 && time.Since(d.failedAt) > failDecay {
+				d.failures = 0
+			}
 			if dec.state == Direct {
 				d.refreshDoT(ctx, s)
 			}
@@ -414,15 +505,27 @@ func (d *Daemon) step(ctx context.Context) {
 		d.rootOK, d.rootFails = false, 2
 		d.dotOK = d.checkDoT(ctx, s)
 	}
+	var ce *codedError
+	if errors.As(err, &ce) && ce.code == "self-test" && time.Since(d.netAt) < settleGrace {
+		if d.Debug {
+			d.Log.Printf("debug: %v, on a network that just changed: tried again", err)
+		}
+		return
+	}
 	d.fail(s, err)
 }
 
-// observe reads the network and probes the root (and the personal DoT resolver) when due.
-func (d *Daemon) observe(ctx context.Context, s settings.Settings) {
-	fp := netinfo.Fingerprint()
+func (d *Daemon) fingerprint(snap netinfo.Snapshot) string {
 	if f, ok := d.Backend.(sysdns.Fingerprinter); ok {
-		fp = f.Fingerprint()
+		return f.Fingerprint()
 	}
+	return snap.Fingerprint
+}
+
+// observe reads the network and probes the root (and the personal DoT resolver) when due.
+func (d *Daemon) observe(ctx context.Context, s settings.Settings, snap netinfo.Snapshot) {
+	fp := d.fingerprint(snap)
+	d.loopback = snap.Loopback
 	d.sysDue = true
 	if p, ok := d.Backend.(sysdns.Paced); ok && fp == d.netPrint && time.Since(d.sysRead) < p.CheckEvery() {
 		d.sysDue = false
@@ -441,6 +544,9 @@ func (d *Daemon) observe(ctx context.Context, s settings.Settings) {
 	changed := fp != d.netPrint || !network.Equal(d.network) || ipv6 != d.ipv6
 	d.netPrint, d.network, d.ipv6 = fp, network, ipv6
 	now := time.Now()
+	if changed {
+		d.netAt, d.retest = now, true
+	}
 	if !changed && now.Before(d.nextProbe) {
 		return
 	}
@@ -494,9 +600,13 @@ func (d *Daemon) checkDoT(ctx context.Context, s settings.Settings) bool {
 // converge makes Unbound and the system DNS match the current situation.
 func (d *Daemon) converge(ctx context.Context, s settings.Settings) (decision, error) {
 	dec := decide(situation{settings: s, rootOK: d.rootOK, dotOK: d.dotOK, signin: d.signinActive(), network: d.network})
-	listen := netinfo.Loopback()
+	listen := d.loopback
+	if len(listen) == 0 {
+		listen = netinfo.Loopback()
+	}
 	if d.ub == nil {
 		d.ubPort = d.pickUnboundPort()
+		d.ctlPort = d.pickControlPort()
 	}
 	cfg := unbound.Config{
 		Listen:          []netip.Addr{d.unboundAddr().Addr()},
@@ -512,20 +622,33 @@ func (d *Daemon) converge(ctx context.Context, s settings.Settings) (decision, e
 		NetworkDNS:      d.network.Servers,
 		LocalZones:      append(unbound.PrivateZones(), d.localDomains(dec.mode)...),
 	}
+	if d.ctlPort != 0 {
+		cfg.ControlPort, cfg.ControlDir = d.ctlPort, d.controlDir()
+	}
 	conf, err := unbound.Render(cfg)
 	if err != nil {
 		return dec, coded("config", fmt.Errorf("unbound configuration: %w", err))
 	}
-	if err := d.runUnbound(ctx, conf); err != nil {
+	err = d.runUnbound(ctx, conf, cfg)
+	if errors.Is(err, errControlFailed) {
+		cfg.ControlPort, cfg.ControlDir = 0, ""
+		if conf, err = unbound.Render(cfg); err == nil {
+			err = d.runUnbound(ctx, conf, cfg)
+		}
+	}
+	if err != nil {
 		return dec, err
 	}
 	if err := d.runFront(listen); err != nil {
 		return dec, err
 	}
-	if dec.state != Offline && dec.state != StrictBlocked {
+	due := d.retest || dec.state != d.lastState || time.Since(d.testedAt) >= selfTestEvery
+	if dec.state != Offline && dec.state != StrictBlocked && due {
 		if err := d.selfTest(ctx, dec.mode != unbound.ForwardNetwork); err != nil {
+			d.retest = true
 			return dec, coded("self-test", fmt.Errorf("self-test (%s): %w", dec.state, err))
 		}
+		d.testedAt, d.retest = time.Now(), false
 	}
 	if !d.applied {
 		d.Log.Printf("pointing the system DNS (%s) at %v", d.Backend.Name(), listen)
@@ -542,45 +665,142 @@ func (d *Daemon) converge(ctx context.Context, s settings.Settings) (decision, e
 	return dec, nil
 }
 
-// runUnbound starts Unbound, or reloads it when its configuration changed.
-func (d *Daemon) runUnbound(ctx context.Context, conf []byte) error {
+// errControlFailed: Unbound did not come up with its remote control open (its port taken, a security policy that
+// refuses it, keys it cannot read): converge starts it again without, for as long as offlokd runs.
+var errControlFailed = errors.New("unbound did not start with its remote control")
+
+// runUnbound starts Unbound, or has it take its new configuration: in place, its cache kept, through its remote
+// control; with a plain reload or a restart, its cache emptied, without it.
+func (d *Daemon) runUnbound(ctx context.Context, conf []byte, cfg unbound.Config) error {
 	if d.ub != nil && bytes.Equal(conf, d.conf) {
 		d.pending = nil // the network came back to what Unbound runs with
 		return nil
 	}
+	d.retest = true
 	if err := os.WriteFile(d.confPath(), conf, 0o644); err != nil {
 		return coded("config", err)
 	}
 	if d.ub == nil {
-		if err := portFree([]netip.Addr{d.unboundAddr().Addr()}, d.unboundAddr().Port()); err != nil {
-			return coded("port-taken", err)
-		}
-		e := d.newEngine()
-		if err := e.Start(); err != nil {
-			return coded("unbound", err)
-		}
-		d.ub = e
-	} else if err := d.ub.Reload(); errors.Is(err, unbound.ErrNoReload) {
-		if !bytes.Equal(conf, d.pending) {
-			d.pending, d.pendingAt = conf, time.Now()
-		}
-		if d.ub.Running() && time.Since(d.pendingAt) < restartSettle {
-			return nil // the running Unbound answers meanwhile, its cache kept
-		}
-		d.pending = nil
-		_ = d.ub.Stop(5 * time.Second)
-		d.ub = nil
-		return d.runUnbound(ctx, conf)
-	} else if err != nil {
-		return coded("unbound", err)
+		return d.startUnbound(ctx, conf, cfg)
 	}
-	d.conf = conf
+	// The network's DNS gives answers Unbound does not check (permissive mode): they go with that mode.
+	leavingNetwork := d.mode == unbound.ForwardNetwork && cfg.Mode != unbound.ForwardNetwork
+	kept := false
+	err := unbound.ErrNoReload
+	if c, ok := d.ub.(unbound.Controlled); ok && !leavingNetwork {
+		if err = c.ReloadKeepCache(); err == nil {
+			kept = true
+		}
+	}
+	if errors.Is(err, unbound.ErrNoReload) {
+		err = d.ub.Reload()
+	}
+	switch {
+	case errors.Is(err, unbound.ErrNoReload):
+		// A restart. When only the network's DNS changed, it waits for the network to settle, the running Unbound
+		// answering meanwhile. A new mode restarts it at once: the running one is what just failed (recursion on a
+		// poor Wi-Fi), and the self-test of the new mode would ask it.
+		if cfg.Mode == d.mode {
+			if !bytes.Equal(conf, d.pending) {
+				d.pending, d.pendingAt = conf, time.Now()
+			}
+			if d.ub.Running() && time.Since(d.pendingAt) < restartSettle {
+				return nil
+			}
+		}
+		d.restartUnbound()
+		return d.startUnbound(ctx, conf, cfg)
+	case err != nil:
+		d.Log.Printf("unbound: reload: %v; starting it again", err)
+		d.restartUnbound()
+		return d.startUnbound(ctx, conf, cfg)
+	}
+	d.pending = nil
+	oldNet, oldZones := d.netDNS, d.zoneSet
+	d.running(conf, cfg)
 	if err := waitAlive(ctx, d.unboundAddr(), d.ub); err != nil {
 		_ = d.ub.Stop(5 * time.Second)
 		d.ub, d.conf = nil, nil
 		return coded("unbound", err)
 	}
+	// The cache kept, what the previous network's DNS said of its own names goes: another network may give them
+	// other addresses.
+	if kept && !slices.Equal(oldNet, cfg.NetworkDNS) {
+		d.flushZones(append(slices.Clone(oldZones), d.zoneSet...))
+	}
 	return nil
+}
+
+func (d *Daemon) restartUnbound() {
+	d.pending = nil
+	_ = d.ub.Stop(5 * time.Second)
+	d.ub, d.conf = nil, nil
+}
+
+func (d *Daemon) startUnbound(ctx context.Context, conf []byte, cfg unbound.Config) error {
+	if err := portFree([]netip.Addr{d.unboundAddr().Addr()}, d.unboundAddr().Port()); err != nil {
+		return coded("port-taken", err)
+	}
+	e := d.newEngine()
+	if err := e.Start(); err != nil {
+		if cfg.ControlPort != 0 {
+			return d.controlFailed(err)
+		}
+		return coded("unbound", err)
+	}
+	d.ub = e
+	if err := waitAlive(ctx, d.unboundAddr(), d.ub); err != nil {
+		_ = d.ub.Stop(5 * time.Second)
+		d.ub, d.conf = nil, nil
+		if cfg.ControlPort != 0 {
+			return d.controlFailed(err)
+		}
+		return coded("unbound", err)
+	}
+	if cfg.ControlPort != 0 {
+		if _, err := d.controlClient().Do(ctx, "status"); err != nil {
+			_ = d.ub.Stop(5 * time.Second)
+			d.ub, d.conf = nil, nil
+			return d.controlFailed(err)
+		}
+	}
+	d.running(conf, cfg)
+	return nil
+}
+
+// running records the configuration the running Unbound has.
+func (d *Daemon) running(conf []byte, cfg unbound.Config) {
+	d.conf, d.mode = conf, cfg.Mode
+	d.netDNS, d.zoneSet = slices.Clone(cfg.NetworkDNS), nil
+	if len(cfg.NetworkDNS) > 0 { // zones are forwarded only to a network's DNS
+		d.zoneSet = slices.Clone(cfg.LocalZones)
+	}
+}
+
+func (d *Daemon) controlFailed(err error) error {
+	d.Log.Printf("unbound did not start with its remote control (%v): it runs without, each new configuration "+
+		"emptying its cache", err)
+	d.control, d.ctlPort = nil, 0
+	return errControlFailed
+}
+
+// flushZones empties Unbound's cache of the zones, each once.
+func (d *Daemon) flushZones(zones []string) {
+	c, ok := d.ub.(unbound.Controlled)
+	if !ok {
+		return
+	}
+	done := map[string]bool{}
+	for _, z := range zones {
+		if done[z] {
+			continue
+		}
+		done[z] = true
+		if err := c.FlushZone(z); err != nil {
+			d.Log.Printf("unbound: empty the cache of %s: %v", z, err)
+			return
+		}
+	}
 }
 
 func (d *Daemon) newEngine() unbound.Engine {
@@ -588,7 +808,11 @@ func (d *Daemon) newEngine() unbound.Engine {
 	if d.Engine != nil {
 		return d.Engine(d.confPath(), d.unboundAddr(), log)
 	}
-	return &unbound.Process{Binary: d.UnboundBin, ConfPath: d.confPath(), Log: log}
+	p := &unbound.Process{Binary: d.UnboundBin, ConfPath: d.confPath(), Log: log}
+	if d.control != nil && d.ctlPort != 0 {
+		p.Control = d.controlClient()
+	}
+	return p
 }
 
 func waitAlive(ctx context.Context, addr netip.AddrPort, p unbound.Engine) error {
@@ -642,7 +866,14 @@ func (d *Daemon) fail(s settings.Settings, err error) {
 			d.Log.Print("system DNS given back")
 		}
 	}
-	d.retryAt = time.Now().Add(retryAfter)
+	d.failures++
+	d.failedAt = time.Now()
+	wait := retryAfter[min(d.failures, len(retryAfter))-1]
+	d.retryAt = time.Now().Add(wait)
+	d.retest = true
+	if d.failures > 1 {
+		d.Log.Printf("failed %d times in a row: trying again in %v", d.failures, wait)
+	}
 	code := ""
 	var ce *codedError
 	if errors.As(err, &ce) {
@@ -671,6 +902,7 @@ func (d *Daemon) runFront(listen []netip.Addr) error {
 		d.serving.Store(nil)
 		d.front.Stop()
 	}
+	d.retest = true
 	addrs := make([]netip.AddrPort, len(listen))
 	for i, a := range listen {
 		addrs[i] = netip.AddrPortFrom(a, d.Port)

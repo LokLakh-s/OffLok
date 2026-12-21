@@ -39,6 +39,9 @@ unbound_user_is() { [ "$(unbounds | awk '{print $1}' | sort -u)" = "$1" ]; }
 unbound_count_is() { [ "$(unbounds | wc -l | tr -d ' ')" -eq "$1" ]; }
 ads_downloaded() { "$offlok" status | grep -Eq 'ads \([0-9]{5,} names\)'; }
 blocked() { dig @127.0.0.1 +short "$1" A | grep -qx 0.0.0.0; }
+control_open() {
+	grep -q 'control-enable: yes' "$conf" && [ "$(stat -f %Lp%Su "/Library/Application Support/OffLok/unbound/control")" = 700root ]
+}
 check_names_list() { "$offlok" check doubleclick.net | grep -q 'AdGuard DNS filter'; }
 offlokd_runs() { pgrep -x offlokd >/dev/null; }
 resolves_through_network() { dig @127.0.0.1 +short example.org A | grep -Eq '^[0-9.]+$'; }
@@ -72,6 +75,7 @@ echo "# DNS sockets:"
 sudo lsof -nP -iUDP:53 -iTCP:53 -sTCP:LISTEN | tail -n +2
 check 'OffLok answers DNS on the loopback only' loopback_only
 check 'Unbound runs as _offlok' unbound_user_is _offlok
+check "Unbound's remote control is open, its keys root's alone" control_open
 
 # The menu bar app, started for the logged-in user by the package (or by hand when no one is).
 if ! app_runs; then

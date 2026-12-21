@@ -8,10 +8,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/loklakh-s/offlok/internal/blocklist"
 	"github.com/loklakh-s/offlok/internal/daemon"
 	"github.com/loklakh-s/offlok/internal/ipc"
+	"github.com/loklakh-s/offlok/internal/settings"
 	"github.com/loklakh-s/offlok/internal/sysdns"
 	"github.com/loklakh-s/offlok/internal/update"
 )
@@ -52,10 +54,29 @@ func main() {
 }
 
 // serve runs OffLok until ctx ends.
-func serve(ctx context.Context, logger *log.Logger, stateDir, unboundDir, socket string) error {
+func serve(ctx context.Context, logger *log.Logger, stateDir, unboundDir, socket string) (err error) {
 	if err := checkPrivileges(); err != nil {
 		return err
 	}
+	release, err := singleInstance()
+	if err != nil {
+		return err
+	}
+	defer release()
+	// From here on, an offlokd that gives up leaves the machine with DNS: a crashed one may have left the system
+	// pointing at OffLok, and nothing would answer there. Except in strict mode, where the user chose no DNS over
+	// the network's.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if s, lerr := settings.Load(filepath.Join(stateDir, "settings.json")); lerr == nil && s.Strict {
+			return
+		}
+		if rerr := sysdns.RestoreAll(stateDir); rerr != nil {
+			logger.Printf("give the system DNS back: %v", rerr)
+		}
+	}()
 	bin, err := findUnbound()
 	if err != nil {
 		return err
@@ -90,12 +111,36 @@ func serve(ctx context.Context, logger *log.Logger, stateDir, unboundDir, socket
 		return err
 	}
 	l, err := ipc.Serve(socket, d.Handle)
-	if err != nil {
+	switch {
+	case err == nil:
+		defer l.Close()
+	case retryChannel:
+		logger.Printf("the local channel %s: %v; OffLok runs without it, trying again every 30 seconds", socket, err)
+		go serveChannelLater(ctx, logger, socket, d.Handle)
+	default:
 		return err
 	}
-	defer l.Close()
 	logger.Printf("offlokd %s, %s, unbound at %s", version, d.Backend.Name(), bin)
 	d.Run(ctx)
 	logger.Print("stopped")
 	return nil
+}
+
+// serveChannelLater opens the local channel as soon as its name is free again.
+func serveChannelLater(ctx context.Context, logger *log.Logger, socket string, h ipc.Handler) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if l, err := ipc.Serve(socket, h); err == nil {
+			logger.Print("the local channel is open")
+			<-ctx.Done()
+			l.Close()
+			return
+		}
+	}
 }

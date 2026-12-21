@@ -2,6 +2,7 @@ package unbound
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -48,6 +49,9 @@ type Process struct {
 	Binary   string
 	ConfPath string
 	Log      func(line string) // Unbound's own log lines (it never logs queried names with our config)
+	// Control is Unbound's remote control, when its configuration opens it: reloads go through it, in place on
+	// Windows too, and may keep the cache.
+	Control *Control
 
 	mu   sync.Mutex
 	proc *os.Process
@@ -130,19 +134,67 @@ func (p *Process) Reload() error {
 	if p.proc == nil {
 		return errors.New("unbound not started")
 	}
+	if p.Control != nil {
+		_, err := p.Control.Do(context.Background(), "reload")
+		return err
+	}
 	return reload(p.proc)
+}
+
+// ReloadKeepCache makes Unbound re-read its configuration and keep its cache, which only the remote control can
+// ask for: ErrNoReload without it. An Unbound older than 1.17.1 reloads and empties its cache.
+func (p *Process) ReloadKeepCache() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.proc == nil {
+		return errors.New("unbound not started")
+	}
+	if p.Control == nil {
+		return ErrNoReload
+	}
+	_, err := p.Control.Do(context.Background(), "reload_keep_cache")
+	if errors.Is(err, ErrUnknownCommand) {
+		_, err = p.Control.Do(context.Background(), "reload")
+	}
+	return err
+}
+
+// FlushZone empties the cache of zone and every name below it: ErrNoReload without the remote control.
+func (p *Process) FlushZone(zone string) error {
+	name, err := CanonicalName(zone)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.proc == nil {
+		return errors.New("unbound not started")
+	}
+	if p.Control == nil {
+		return ErrNoReload
+	}
+	_, err = p.Control.Do(context.Background(), "flush_zone "+name)
+	return err
 }
 
 // Stop ends Unbound, killing it if it has not stopped after timeout.
 func (p *Process) Stop(timeout time.Duration) error {
 	p.mu.Lock()
-	proc, done := p.proc, p.done
+	proc, done, control := p.proc, p.done, p.Control
 	p.mu.Unlock()
 	if proc == nil {
 		return nil
 	}
-	if err := proc.Signal(syscall.SIGTERM); err != nil { // Windows has no SIGTERM
-		_ = proc.Kill()
+	// Asked through its remote control, Unbound stops cleanly on Windows too, which has no SIGTERM.
+	asked := false
+	if control != nil && timeout > 0 {
+		_, err := control.Do(context.Background(), "stop")
+		asked = err == nil
+	}
+	if !asked {
+		if err := proc.Signal(syscall.SIGTERM); err != nil { // Windows has no SIGTERM
+			_ = proc.Kill()
+		}
 	}
 	select {
 	case <-done:
