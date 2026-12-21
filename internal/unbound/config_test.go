@@ -211,9 +211,10 @@ func TestRenderRemoteControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(out)
+	// The paths follow the separator of the system running the test (backslashes on the Windows CI).
 	for _, want := range []string{"control-enable: yes\n", "control-interface: 127.0.0.1\n", "control-port: 53531\n",
-		"control-use-cert: yes\n", `server-key-file: "/var/lib/unbound/offlok/control/unbound_server.key"`,
-		`server-cert-file: "/var/lib/unbound/offlok/control/unbound_server.pem"`} {
+		"control-use-cert: yes\n", `server-key-file: "` + filepath.Join(c.ControlDir, ServerKeyFile) + `"`,
+		`server-cert-file: "` + filepath.Join(c.ControlDir, ServerCertFile) + `"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)
 		}
