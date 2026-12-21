@@ -58,9 +58,9 @@ Check 'Unbound keeps the root trust anchor itself (it may write root.key)' {
     Wait-Until 60 { (Get-Content "$env:ProgramData\OffLok\unbound\keys\root.key" -Raw) -match 'autotrust trust anchor file' }
 }
 # Windows restarts a service that crashed; told so, also one that stopped with an error (Unbound missing at boot).
-Check 'the service is restarted after any failure, a crash or not' {
-    (sc.exe qfailureflag OffLok | Out-String) -match 'NON_CRASH_FAILURES\s*:\s*TRUE'
-}
+$flag = (sc.exe qfailureflag OffLok | Out-String).Trim()
+"# sc qfailureflag: $($flag -replace '\s+', ' ')"
+Check 'the service is restarted after any failure, a crash or not' { $flag -match 'NON_?CRASH_FAILURES\s*:\s*TRUE' }
 Check "Unbound's remote control is open, on 127.0.0.1 only" {
     $conf = Get-Content "$env:ProgramData\OffLok\unbound\unbound.conf" -Raw
     $conf -match 'control-enable: yes' -and $conf -match 'control-interface: 127\.0\.0\.1' -and $conf -match 'control-use-cert: yes'
